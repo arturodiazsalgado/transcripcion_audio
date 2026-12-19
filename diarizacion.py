@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import torch
 import json
 from pathlib import Path
 
@@ -39,6 +40,7 @@ def diarizar(
     max_speakers: int | None = None,
     num_speakers: int | None = None,
     token: str | None = None,
+    dispositivo: str = "cpu",
 ) -> dict:
     """
     Identifica voces distintas sin inferir identidad ni rol.
@@ -62,6 +64,21 @@ def diarizar(
         if token
         else Pipeline.from_pretrained(MODELO_DIARIZACION)
     )
+    dispositivo = dispositivo.lower().strip()
+
+    if dispositivo not in {"cpu", "cuda"}:
+        raise ValueError(
+            f"Dispositivo de diarización no soportado: {dispositivo}"
+        )
+
+    if dispositivo == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "Se solicitó CUDA para diarización, "
+                "pero PyTorch no detecta una GPU CUDA."
+            )
+
+    pipeline.to(torch.device(dispositivo))
 
     parametros = {}
     if num_speakers is not None:
@@ -109,4 +126,5 @@ def diarizar(
         "json_exclusiva": ruta_exclusiva,
         "modelo": MODELO_DIARIZACION,
         "speakers": speakers,
+        "dispositivo": dispositivo,
     }
