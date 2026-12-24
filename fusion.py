@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-
 # ============================================================
 # UTILIDADES
 # ============================================================
+
 
 def formato_tiempo(segundos: float) -> str:
     """Convierte segundos a HH:MM:SS para la salida TXT."""
@@ -84,10 +85,9 @@ def _cargar_json(ruta: str | Path) -> Any:
 # ASIGNACIÓN TEMPORAL DE SPEAKER
 # ============================================================
 
+
 def speaker_intervalo(
-    inicio: float,
-    fin: float,
-    diarizacion: list[dict],
+    inicio: float, fin: float, diarizacion: list[dict]
 ) -> tuple[str, float, str]:
     """
     Asigna un intervalo al speaker con mayor solapamiento.
@@ -134,123 +134,90 @@ def speaker_intervalo(
 # WORD-LEVEL ALIGNMENT
 # ============================================================
 
+
+def _intervalo_valido(item: dict) -> tuple[float, float] | None:
+    try:
+        inicio, fin = float(item["start"]), float(item["end"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if math.isfinite(inicio) and math.isfinite(fin) and 0 <= inicio <= fin:
+        return inicio, fin
+    return None
+
+
+def _contiene_en_orden(texto: str, fragmento: str) -> bool:
+    """Comprueba qué representación conserva todas las palabras reconocidas."""
+    palabras = iter(re.findall(r"\w+", texto.casefold()))
+    return all(palabra in palabras for palabra in re.findall(r"\w+", fragmento.casefold()))
+
+
 def alinear_palabras(
-    whisper: dict,
-    diarizacion: list[dict],
-    audio_side: str,
+    whisper: dict, diarizacion: list[dict], audio_side: str
 ) -> tuple[list[dict], dict]:
-    """
-    Alinea cada palabra de Whisper con la diarización exclusiva.
-
-    Si un segmento no contiene words/timestamps utilizables,
-    aplica fallback al segmento completo para mantener compatibilidad.
-    """
+    """Usa tiempos de palabra completos o conserva el texto con el intervalo del segmento."""
     unidades: list[dict] = []
+    estadisticas = dict.fromkeys(
+        (
+            "word_units",
+            "segment_fallback_units",
+            "overlap_assignments",
+            "nearest_assignments",
+            "unknown_assignments",
+        ),
+        0,
+    )
 
-    estadisticas = {
-        "word_units": 0,
-        "segment_fallback_units": 0,
-        "overlap_assignments": 0,
-        "nearest_assignments": 0,
-        "unknown_assignments": 0,
-    }
-
-    for segmento in whisper.get("segments", []):
-        palabras = segmento.get("words") or []
-        palabras_validas = []
-
-        for palabra in palabras:
-            inicio = palabra.get("start")
-            fin = palabra.get("end")
-            texto = palabra.get("word", palabra.get("text", ""))
-
-            if (
-                inicio is None
-                or fin is None
-                or texto is None
-                or str(texto) == ""
-            ):
-                continue
-
-            palabras_validas.append(
-                {
-                    "start": float(inicio),
-                    "end": float(fin),
-                    "text": str(texto),
-                    "asr_probability": palabra.get("probability"),
-                }
-            )
-
-        # Camino principal: word-level.
-        if palabras_validas:
-            for palabra in palabras_validas:
-                speaker, confianza, metodo = speaker_intervalo(
-                    palabra["start"],
-                    palabra["end"],
-                    diarizacion,
-                )
-
-                unidades.append(
-                    {
-                        "start": palabra["start"],
-                        "end": palabra["end"],
-                        "speaker": speaker,
-                        "audio_side": audio_side,
-                        "confidence": confianza,
-                        "alignment_method": f"word_{metodo}",
-                        "text": palabra["text"],
-                        "asr_probability": palabra["asr_probability"],
-                    }
-                )
-
-                estadisticas["word_units"] += 1
-                if metodo == "overlap":
-                    estadisticas["overlap_assignments"] += 1
-                elif metodo == "nearest":
-                    estadisticas["nearest_assignments"] += 1
-                else:
-                    estadisticas["unknown_assignments"] += 1
-
-            continue
-
-        # Fallback: segmento completo.
-        texto_segmento = str(segmento.get("text", "")).strip()
-        inicio_segmento = segmento.get("start")
-        fin_segmento = segmento.get("end")
-
-        if (
-            not texto_segmento
-            or inicio_segmento is None
-            or fin_segmento is None
-        ):
-            continue
-
-        speaker, confianza, metodo = speaker_intervalo(
-            float(inicio_segmento),
-            float(fin_segmento),
-            diarizacion,
-        )
-
+    def agregar(
+        intervalo: tuple[float, float], texto: str, nivel: str, probabilidad: float | None = None
+    ) -> None:
+        inicio, fin = intervalo
+        speaker, confianza, metodo = speaker_intervalo(inicio, fin, diarizacion)
         unidades.append(
             {
-                "start": float(inicio_segmento),
-                "end": float(fin_segmento),
+                "start": inicio,
+                "end": fin,
                 "speaker": speaker,
                 "audio_side": audio_side,
                 "confidence": confianza,
-                "alignment_method": f"segment_{metodo}",
-                "text": texto_segmento,
-                "asr_probability": None,
+                "alignment_method": f"{nivel}_{metodo}",
+                "text": texto,
+                "asr_probability": probabilidad,
             }
         )
+        estadisticas["word_units" if nivel == "word" else "segment_fallback_units"] += 1
+        clave = "unknown" if metodo == "no_diarization" else metodo
+        estadisticas[f"{clave}_assignments"] += 1
 
-        estadisticas["segment_fallback_units"] += 1
-        if metodo == "overlap":
-            estadisticas["overlap_assignments"] += 1
-        elif metodo == "nearest":
-            estadisticas["nearest_assignments"] += 1
+    for numero, segmento in enumerate(whisper.get("segments") or []):
+        palabras = []
+        for palabra in segmento.get("words") or []:
+            token = palabra.get("word") or palabra.get("text")
+            if token and token.strip():
+                palabras.append((token, _intervalo_valido(palabra), palabra.get("probability")))
+        texto_tokens = _unir_palabras([token for token, _, _ in palabras])
+        texto_segmento = (segmento.get("text") or "").strip()
+        coincide = "".join(texto_tokens.split()) == "".join(texto_segmento.split())
+        tiempos = [t for _, t, _ in palabras if t is not None]
+        tiempos_completos = len(tiempos) == len(palabras) and tiempos == sorted(tiempos)
+        if palabras and (coincide or not texto_segmento) and tiempos_completos:
+            for token, intervalo, probabilidad in palabras:
+                agregar(intervalo, token, "word", probabilidad)
+            continue
+
+        # Una lista de palabras puede estar incompleta aunque sus tiempos sean válidos.
+        if _contiene_en_orden(texto_segmento, texto_tokens) and texto_segmento:
+            texto = texto_segmento
+        elif _contiene_en_orden(texto_tokens, texto_segmento):
+            texto = texto_tokens
         else:
-            estadisticas["unknown_assignments"] += 1
+            raise ValueError(f"Texto y palabras incompatibles en el segmento {numero}.")
+        if texto:
+            intervalo = _intervalo_valido(segmento)
+            if intervalo is None:
+                raise ValueError(f"El segmento {numero} contiene texto sin un intervalo válido.")
+            agregar(intervalo, texto, "segment")
+    if not unidades and (whisper.get("text") or "").strip():
+        raise ValueError("La transcripción contiene texto sin segmentos alineables.")
 
     return unidades, estadisticas
 
@@ -259,10 +226,8 @@ def alinear_palabras(
 # AGRUPACIÓN EN INTERVENCIONES
 # ============================================================
 
-def agrupar_intervenciones(
-    unidades: list[dict],
-    gap_agrupar: float = 1.5,
-) -> list[dict]:
+
+def agrupar_intervenciones(unidades: list[dict], gap_agrupar: float = 1.5) -> list[dict]:
     """
     Reagrupa palabras/unidades consecutivas del mismo speaker.
 
@@ -272,18 +237,12 @@ def agrupar_intervenciones(
     if not unidades:
         return []
 
-    unidades = sorted(
-        unidades,
-        key=lambda x: (float(x["start"]), float(x["end"])),
-    )
+    unidades = sorted(unidades, key=lambda x: (float(x["start"]), float(x["end"])))
 
     intervenciones: list[dict] = []
 
     def nueva_intervencion(unidad: dict) -> dict:
-        duracion = max(
-            float(unidad["end"]) - float(unidad["start"]),
-            0.001,
-        )
+        duracion = max(float(unidad["end"]) - float(unidad["start"]), 0.001)
         return {
             "start": float(unidad["start"]),
             "end": float(unidad["end"]),
@@ -310,13 +269,8 @@ def agrupar_intervenciones(
             actual["end"] = max(float(actual["end"]), float(unidad["end"]))
             actual["_tokens"].append(unidad["text"])
 
-            duracion = max(
-                float(unidad["end"]) - float(unidad["start"]),
-                0.001,
-            )
-            actual["_confidence_weighted_sum"] += (
-                float(unidad["confidence"]) * duracion
-            )
+            duracion = max(float(unidad["end"]) - float(unidad["start"]), 0.001)
+            actual["_confidence_weighted_sum"] += float(unidad["confidence"]) * duracion
             actual["_duration_sum"] += duracion
             actual["_alignment_methods"].add(unidad["alignment_method"])
         else:
@@ -326,16 +280,10 @@ def agrupar_intervenciones(
 
     for item in intervenciones:
         duracion_total = max(float(item["_duration_sum"]), 0.001)
-        confianza = (
-            float(item["_confidence_weighted_sum"]) / duracion_total
-        )
+        confianza = float(item["_confidence_weighted_sum"]) / duracion_total
 
         metodos = sorted(item["_alignment_methods"])
-        metodo_final = (
-            "word_level"
-            if metodos == ["word_overlap"]
-            else "+".join(metodos)
-        )
+        metodo_final = "word_level" if metodos == ["word_overlap"] else "+".join(metodos)
 
         salida.append(
             {
@@ -343,10 +291,7 @@ def agrupar_intervenciones(
                 "end": round(float(item["end"]), 4),
                 "speaker": item["speaker"],
                 "audio_side": item["audio_side"],
-                "speaker_overlap_confidence": round(
-                    min(max(confianza, 0.0), 1.0),
-                    4,
-                ),
+                "speaker_overlap_confidence": round(min(max(confianza, 0.0), 1.0), 4),
                 "alignment_method": metodo_final,
                 "text": _unir_palabras(item["_tokens"]),
             }
@@ -359,10 +304,8 @@ def agrupar_intervenciones(
 # PROCESAR UNA RAMA
 # ============================================================
 
-def fusionar_rama(
-    rama: dict,
-    gap_agrupar: float = 1.5,
-) -> tuple[list[dict], list[dict], dict]:
+
+def fusionar_rama(rama: dict, gap_agrupar: float = 1.5) -> tuple[list[dict], list[dict], dict]:
     """Fusiona una rama de audio (MONO, SIDE_A o SIDE_B)."""
     whisper = _cargar_json(rama["transcripcion_json"])
     diarizacion = _cargar_json(rama["diarizacion_json"])
@@ -370,30 +313,17 @@ def fusionar_rama(
     audio_side = str(rama.get("label", "MONO"))
 
     unidades, estadisticas = alinear_palabras(
-        whisper=whisper,
-        diarizacion=diarizacion,
-        audio_side=audio_side,
+        whisper=whisper, diarizacion=diarizacion, audio_side=audio_side
     )
 
-    intervenciones = agrupar_intervenciones(
-        unidades=unidades,
-        gap_agrupar=gap_agrupar,
-    )
+    intervenciones = agrupar_intervenciones(unidades=unidades, gap_agrupar=gap_agrupar)
 
     speakers_ids = sorted(
-        {
-            str(turno["speaker"])
-            for turno in diarizacion
-            if turno.get("speaker") is not None
-        }
+        {str(turno["speaker"]) for turno in diarizacion if turno.get("speaker") is not None}
     )
 
     speakers = [
-        {
-            "speaker_id": speaker_id,
-            "audio_side": audio_side,
-        }
-        for speaker_id in speakers_ids
+        {"speaker_id": speaker_id, "audio_side": audio_side} for speaker_id in speakers_ids
     ]
 
     estadisticas.update(
@@ -410,6 +340,7 @@ def fusionar_rama(
 # ============================================================
 # SALIDA FINAL MULTIRRAMA
 # ============================================================
+
 
 def fusionar_ramas(
     *,
@@ -450,20 +381,13 @@ def fusionar_ramas(
     alignment_por_rama: list[dict] = []
 
     for rama in ramas:
-        intervenciones, speakers, estadisticas = fusionar_rama(
-            rama=rama,
-            gap_agrupar=gap_agrupar,
-        )
+        intervenciones, speakers, estadisticas = fusionar_rama(rama=rama, gap_agrupar=gap_agrupar)
         todas_intervenciones.extend(intervenciones)
         todos_speakers.extend(speakers)
         alignment_por_rama.append(estadisticas)
 
     todas_intervenciones.sort(
-        key=lambda x: (
-            float(x["start"]),
-            str(x["audio_side"]),
-            str(x["speaker"]),
-        )
+        key=lambda x: (float(x["start"]), str(x["audio_side"]), str(x["speaker"]))
     )
 
     # Evitar duplicados en metadata de speakers.
@@ -500,7 +424,6 @@ def fusionar_ramas(
         )
     )
 
-    # main_function.py renombra luego estos archivos al experiment_id.
     # Los nombres de personas no se incluyen en filenames.
     nombre_base = archivo_origen.stem
     ruta_txt = carpeta_salida / f"{nombre_base}.txt"
@@ -516,15 +439,9 @@ def fusionar_ramas(
             "audio_strategy": estrategia_audio,
         },
         "participants": {
-            "agent": {
-                "name": nombre_ejecutivo,
-            },
-            "expected_client": {
-                "name": nombre_cliente,
-            },
-            "third_parties": {
-                "possible": bool(terceros_posibles),
-            },
+            "agent": {"name": nombre_ejecutivo},
+            "expected_client": {"name": nombre_cliente},
+            "third_parties": {"possible": bool(terceros_posibles)},
         },
         "identity_constraints": {
             "speaker_ids_are_acoustic_clusters_only": True,
@@ -536,24 +453,18 @@ def fusionar_ramas(
             "language": idioma,
             # Fuente de verdad: pyannote, no las intervenciones finales.
             "detected_speaker_count": len(
-                {
-                    (s["speaker_id"], s["audio_side"])
-                    for s in speakers_unicos
-                }
+                {(s["speaker_id"], s["audio_side"]) for s in speakers_unicos}
             ),
             "transcription_models": modelos_transcripcion,
             "transcription_backends": backends_transcripcion,
             "diarization_models": modelos_diarizacion,
             "branches_processed": [
-                {
-                    "label": rama.get("label"),
-                    "audio": str(rama.get("audio", "")),
-                }
+                {"label": rama.get("label"), "audio": Path(rama.get("audio") or "").name}
                 for rama in ramas
             ],
             "speaker_alignment": {
                 "method": "word_level",
-                "fallback": "segment_level_when_words_unavailable",
+                "fallback": "segment_level_when_words_incomplete",
                 "nearest_speaker_fallback": True,
                 "gap_group_seconds": float(gap_agrupar),
                 "branches": alignment_por_rama,
@@ -563,21 +474,13 @@ def fusionar_ramas(
         "segments": todas_intervenciones,
     }
 
-    ruta_json.write_text(
-        json.dumps(datos, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    ruta_json.write_text(json.dumps(datos, ensure_ascii=False, indent=2), encoding="utf-8")
 
     with ruta_txt.open("w", encoding="utf-8") as archivo_txt:
         for item in todas_intervenciones:
             inicio = formato_tiempo(item["start"])
             fin = formato_tiempo(item["end"])
-            archivo_txt.write(
-                f"[{inicio} --> {fin}] {item['speaker']}:\n"
-            )
+            archivo_txt.write(f"[{inicio} --> {fin}] {item['speaker']}:\n")
             archivo_txt.write(item["text"].strip() + "\n\n")
 
-    return {
-        "txt": ruta_txt,
-        "json": ruta_json,
-    }
+    return {"txt": ruta_txt, "json": ruta_json}

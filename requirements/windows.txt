@@ -1,2 +1,5 @@
 -r common.txt
-faster-whisper
+faster-whisper==1.2.1
+ctranslate2==4.9.3
+# Faster Whisper 1.2.1 usa metadata_errors al abrir el audio con PyAV.
+av==18.1.1

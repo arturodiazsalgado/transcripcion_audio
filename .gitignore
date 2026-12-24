@@ -1,0 +1,33 @@
+# Entornos y herramientas locales
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Grabaciones, documentos fuente, transcripciones y artefactos de evaluación
+/input/*
+!/input/.gitkeep
+/output/
+/temp/
+*.mp3
+*.wav
+*.m4a
+*.flac
+*.ogg
+*.opus
+*.aac
+*.mp4
+*.docx
+
+# Documentos de trabajo y parche local de una integración previa
+/INSTRUCCIONES.md
+/README_demo.md
+/integracion.patch

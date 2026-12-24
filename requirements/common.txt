@@ -1,2 +1,7 @@
-pyannote.audio
-huggingface_hub[hf_xet]
+# Python 3.12. Conjunto nativo verificado en Windows.
+torch==2.15.0
+torchaudio==2.11.1
+torchcodec==1.0.0
+pyannote.audio==4.2.0
+# CLI de autenticación y descarga de modelos.
+huggingface-hub==2.7.0

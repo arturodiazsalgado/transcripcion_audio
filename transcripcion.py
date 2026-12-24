@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
-import platform
 from pathlib import Path
 
+from entorno import configurar_entorno, es_apple_silicon, verificar_cuda_asr
 
 # ============================================================
 # MODELOS
@@ -22,20 +22,13 @@ MODELO_WINDOWS_RAPIDO = "large-v3-turbo"
 # MLX WHISPER - macOS Apple Silicon
 # ============================================================
 
-def _transcribir_mlx(
-    audio_entrada: Path,
-    idioma: str,
-    modo: str,
-) -> tuple[dict, str]:
+
+def _transcribir_mlx(audio_entrada: Path, idioma: str, modo: str) -> tuple[dict, str]:
     import mlx_whisper
 
     modo = modo.lower().strip()
 
-    modelo = (
-        MODELO_MLX_RAPIDO
-        if modo == "rapido"
-        else MODELO_MLX_CALIDAD
-    )
+    modelo = MODELO_MLX_RAPIDO if modo == "rapido" else MODELO_MLX_CALIDAD
 
     resultado = mlx_whisper.transcribe(
         str(audio_entrada),
@@ -52,21 +45,15 @@ def _transcribir_mlx(
 # FASTER-WHISPER - Windows / Linux
 # ============================================================
 
+
 def _transcribir_faster_whisper(
-    audio_entrada: Path,
-    idioma: str,
-    modo: str,
-    dispositivo: str,
+    audio_entrada: Path, idioma: str, modo: str, dispositivo: str
 ) -> tuple[dict, str, str]:
     from faster_whisper import WhisperModel
 
     modo = modo.lower().strip()
 
-    modelo = (
-        MODELO_WINDOWS_RAPIDO
-        if modo == "rapido"
-        else MODELO_WINDOWS_CALIDAD
-    )
+    modelo = MODELO_WINDOWS_RAPIDO if modo == "rapido" else MODELO_WINDOWS_CALIDAD
 
     dispositivo = dispositivo.lower().strip()
 
@@ -77,22 +64,12 @@ def _transcribir_faster_whisper(
         compute_type = "int8_float16"
 
     else:
-        raise ValueError(
-            f"Dispositivo ASR no soportado: {dispositivo}"
-        )
+        raise ValueError(f"Dispositivo ASR no soportado: {dispositivo}")
 
-    model = WhisperModel(
-        modelo,
-        device=dispositivo,
-        compute_type=compute_type,
-    )
+    model = WhisperModel(modelo, device=dispositivo, compute_type=compute_type)
 
     segments_generator, info = model.transcribe(
-        str(audio_entrada),
-        language=idioma,
-        beam_size=5,
-        word_timestamps=True,
-        vad_filter=True,
+        str(audio_entrada), language=idioma, beam_size=5, word_timestamps=True, vad_filter=True
     )
 
     segmentos = []
@@ -103,36 +80,32 @@ def _transcribir_faster_whisper(
 
         if segmento.words:
             for palabra in segmento.words:
-                palabras.append({
-                    "word": palabra.word,
-                    "start": (
-                        float(palabra.start)
-                        if palabra.start is not None
-                        else None
-                    ),
-                    "end": (
-                        float(palabra.end)
-                        if palabra.end is not None
-                        else None
-                    ),
-                    "probability": (
-                        float(palabra.probability)
-                        if palabra.probability is not None
-                        else None
-                    ),
-                })
+                palabras.append(
+                    {
+                        "word": palabra.word,
+                        "start": (float(palabra.start) if palabra.start is not None else None),
+                        "end": (float(palabra.end) if palabra.end is not None else None),
+                        "probability": (
+                            float(palabra.probability)
+                            if palabra.probability is not None
+                            else None
+                        ),
+                    }
+                )
 
         texto = segmento.text.strip()
 
         if texto:
             texto_completo.append(texto)
 
-        segmentos.append({
-            "start": float(segmento.start),
-            "end": float(segmento.end),
-            "text": texto,
-            "words": palabras,
-        })
+        segmentos.append(
+            {
+                "start": float(segmento.start),
+                "end": float(segmento.end),
+                "text": texto,
+                "words": palabras,
+            }
+        )
 
     resultado = {
         "text": " ".join(texto_completo),
@@ -148,6 +121,7 @@ def _transcribir_faster_whisper(
 # ============================================================
 # FUNCIÓN PRINCIPAL
 # ============================================================
+
 
 def transcribir(
     audio_entrada: str | Path,
@@ -177,30 +151,24 @@ def transcribir(
     carpeta_temp.mkdir(parents=True, exist_ok=True)
 
     if not audio_entrada.exists():
-        raise FileNotFoundError(
-            f"No existe el archivo de audio: {audio_entrada}"
-        )
+        raise FileNotFoundError(f"No existe el archivo de audio: {audio_entrada}")
 
     modo = modo.lower().strip()
 
     if modo not in {"calidad", "rapido"}:
-        raise ValueError(
-            "modo debe ser 'calidad' o 'rapido'. "
-            f"Valor recibido: {modo!r}"
-        )
+        raise ValueError(f"modo debe ser 'calidad' o 'rapido'. Valor recibido: {modo!r}")
 
-    sistema = platform.system()
-    arquitectura = platform.machine().lower()
-
-    # --------------------------------------------------------
-    # macOS Apple Silicon
-    # --------------------------------------------------------
-
-    if sistema == "Darwin" and arquitectura in {"arm64", "aarch64"}:
+    dispositivo = dispositivo.lower().strip()
+    if dispositivo not in {"cpu", "cuda"}:
+        raise ValueError(f"Dispositivo ASR no soportado: {dispositivo}")
+    if es_apple_silicon() and dispositivo == "cuda":
+        raise ValueError("Apple Silicon utiliza el backend MLX. Omite dispositivo_asr.")
+    configurar_entorno(cuda=dispositivo == "cuda")
+    if dispositivo == "cuda":
+        verificar_cuda_asr()
+    if es_apple_silicon():
         resultado, modelo = _transcribir_mlx(
-            audio_entrada=audio_entrada,
-            idioma=idioma,
-            modo=modo,
+            audio_entrada=audio_entrada, idioma=idioma, modo=modo
         )
 
         backend = "mlx-whisper"
@@ -213,10 +181,7 @@ def transcribir(
 
     else:
         resultado, modelo, compute_type = _transcribir_faster_whisper(
-            audio_entrada=audio_entrada,
-            idioma=idioma,
-            modo=modo,
-            dispositivo=dispositivo,
+            audio_entrada=audio_entrada, idioma=idioma, modo=modo, dispositivo=dispositivo
         )
 
         backend = "faster-whisper"
@@ -228,14 +193,7 @@ def transcribir(
 
     ruta_json = carpeta_temp / f"{nombre_salida}.json"
 
-    ruta_json.write_text(
-        json.dumps(
-            resultado,
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    ruta_json.write_text(json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # --------------------------------------------------------
     # INFORMACIÓN DE EJECUCIÓN

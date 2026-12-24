@@ -1,0 +1,8 @@
+# Perfil CPU. La rueda de PyPI para Linux incluye bibliotecas NVIDIA.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+-r common.txt
+faster-whisper==1.2.1
+ctranslate2==4.9.3
+# Faster Whisper 1.2.1 usa metadata_errors al abrir el audio con PyAV.
+av==18.1.1

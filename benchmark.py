@@ -1,727 +1,289 @@
 from __future__ import annotations
 
+import argparse
 import csv
-import os
 import time
+from datetime import datetime
 from pathlib import Path
 
-
-# ============================================================
-# DLLs WINDOWS: FFMPEG + CUDA + CUDNN
-# ============================================================
-
-FFMPEG_SHARED = Path(
-    r"C:\Users\IronD\AppData\Local\Microsoft\WinGet\Packages"
-    r"\Gyan.FFmpeg.Shared_Microsoft.Winget.Source_8wekyb3d8bbwe"
-    r"\ffmpeg-9.1-full_build-shared\bin"
-)
-
-CUDA_BIN = Path(
-    r"C:\Program Files\NVIDIA GPU Computing Toolkit"
-    r"\CUDA\v12.6\bin"
-)
-
-CUDNN_BIN = Path(
-    r"C:\Program Files\NVIDIA\CUDNN"
-    r"\v9.29\bin\12.9\x64"
-)
-
-
-DLL_DIRS = [
-    FFMPEG_SHARED,
-    CUDA_BIN,
-    CUDNN_BIN,
-]
-
-
-# ============================================================
-# VERIFICAR CARPETAS
-# ============================================================
-
-for carpeta in DLL_DIRS:
-    if not carpeta.exists():
-        raise FileNotFoundError(
-            f"No existe la carpeta:\n{carpeta}"
-        )
-
-
-# ============================================================
-# PONER DLLs PRIMERO EN PATH
-# ============================================================
-
-os.environ["PATH"] = (
-    os.pathsep.join(
-        str(carpeta)
-        for carpeta in DLL_DIRS
-    )
-    + os.pathsep
-    + os.environ.get("PATH", "")
-)
-
-
-# ============================================================
-# WINDOWS: REGISTRAR CARPETAS DE DLL
-# ============================================================
-
-_DLL_DIR_HANDLES = []
-
-if os.name == "nt":
-    for carpeta in DLL_DIRS:
-        _DLL_DIR_HANDLES.append(
-            os.add_dll_directory(
-                str(carpeta)
-            )
-        )
-
-
-# ============================================================
-# IMPORTAR PIPELINE DESPUÉS DE CONFIGURAR DLLs
-# ============================================================
-
+from entorno import configurar_entorno, es_apple_silicon, verificar_cuda_asr
 from main_function import procesar_llamada
-
-
-# ============================================================
-# CONFIGURACIÓN
-# ============================================================
 
 ARCHIVO = "input/axon_test_30s.mp3"
 
 MIN_SPEAKERS = 2
 MAX_SPEAKERS = 2
 
-RUN_ID = "run06"
+RUN_ID = datetime.now().strftime("run_%Y%m%d_%H%M%S")
 
 CARPETA_SALIDA = Path("output")
 
-CSV_SALIDA = (
-    CARPETA_SALIDA
-    / f"benchmark_{RUN_ID}.csv"
-)
+CSV_SALIDA = CARPETA_SALIDA / f"benchmark_{RUN_ID}.csv"
 
-
-# ============================================================
-# PRUEBAS
-# ============================================================
 
 PRUEBAS = [
-    {
-        "nombre": "large_cpu_cpu",
-        "modo": "calidad",
-        "asr": "cpu",
-        "diar": "cpu",
-    },
-
-    {
-        "nombre": "large_cuda_cpu",
-        "modo": "calidad",
-        "asr": "cuda",
-        "diar": "cpu",
-    },
+    {"nombre": "large_cpu_cpu", "modo": "calidad", "asr": "cpu", "diar": "cpu"},
+    {"nombre": "large_cuda_cpu", "modo": "calidad", "asr": "cuda", "diar": "cpu"},
 ]
 
 
-# ============================================================
-# GUARDAR CSV
-# ============================================================
-
-def guardar_csv(
-    resultados: list[dict],
-) -> None:
+def guardar_csv(resultados: list[dict]) -> None:
 
     if not resultados:
         return
 
-    columnas = list(
-        resultados[0].keys()
-    )
+    columnas = list(resultados[0].keys())
 
-    with CSV_SALIDA.open(
-        "w",
-        newline="",
-        encoding="utf-8-sig",
-    ) as archivo_csv:
-
-        writer = csv.DictWriter(
-            archivo_csv,
-            fieldnames=columnas,
-        )
+    with CSV_SALIDA.open("w", newline="", encoding="utf-8-sig") as archivo_csv:
+        writer = csv.DictWriter(archivo_csv, fieldnames=columnas)
 
         writer.writeheader()
 
-        writer.writerows(
-            resultados
-        )
+        writer.writerows(resultados)
 
 
-# ============================================================
-# COMPROBACIÓN TORCHCODEC
-# ============================================================
-
-def probar_torchcodec() -> None:
+def probar_torchcodec(archivo: str = ARCHIVO) -> None:
 
     print("=" * 80)
     print("COMPROBACIÓN TORCHCODEC / FFMPEG")
     print("=" * 80)
 
-    print(
-        f"FFmpeg Shared: {FFMPEG_SHARED}"
-    )
+    print(f"FFmpeg: {configurar_entorno()['ffmpeg']}")
 
     try:
         from torchcodec.decoders import AudioDecoder
 
-        decoder = AudioDecoder(
-            str(
-                Path(ARCHIVO)
-                .expanduser()
-                .resolve()
-            )
-        )
-
-        print(
-            "TorchCodec decode: OK"
-        )
-
-        # Mantener referencia hasta completar
-        # la comprobación.
-        _ = decoder
+        decoder = AudioDecoder(archivo)
+        inicio = decoder.metadata.begin_stream_seconds or 0.0
+        muestras = decoder.get_samples_played_in_range(inicio, inicio + 1.0)
+        if not muestras.data.numel():
+            raise RuntimeError("TorchCodec no decodificó muestras.")
+        print("TorchCodec decode: OK")
 
     except Exception as error:
+        print("\nTorchCodec decode: ERROR")
 
-        print(
-            "\nTorchCodec decode: ERROR"
-        )
-
-        print(
-            f"{type(error).__name__}: "
-            f"{error}"
-        )
+        print(f"{type(error).__name__}: {error}")
 
         raise
 
     print("=" * 80)
 
 
-# ============================================================
-# EJECUCIÓN
-# ============================================================
+def main(archivo: str = ARCHIVO) -> None:
 
-def main() -> None:
+    CARPETA_SALIDA.mkdir(parents=True, exist_ok=True)
 
-    CARPETA_SALIDA.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    configurar_entorno()
+    pruebas = list(PRUEBAS)
+    if es_apple_silicon():
+        pruebas = [
+            dict(prueba, nombre="large_mlx_cpu") for prueba in pruebas if prueba["asr"] == "cpu"
+        ]
+    if any(prueba["asr"] == "cuda" for prueba in pruebas):
+        try:
+            verificar_cuda_asr()
+        except (RuntimeError, OSError) as error:
+            print(f"Se omiten las pruebas de transcripción con CUDA. {error}")
+            pruebas = [prueba for prueba in pruebas if prueba["asr"] != "cuda"]
 
-    # --------------------------------------------------------
-    # PRECHECK
-    # --------------------------------------------------------
+    if not pruebas:
+        raise RuntimeError("No hay pruebas disponibles con esta configuración.")
 
-    probar_torchcodec()
+    probar_torchcodec(archivo)
 
     resultados = []
 
-    inicio_benchmark = (
-        time.perf_counter()
-    )
+    inicio_benchmark = time.perf_counter()
 
-    total_pruebas = len(
-        PRUEBAS
-    )
+    total_pruebas = len(pruebas)
 
     print()
     print("=" * 80)
     print("BENCHMARK CALL TRANSCRIBER")
     print("=" * 80)
 
-    print(
-        f"Audio:       {ARCHIVO}"
-    )
+    print(f"Audio:       {archivo}")
 
-    print(
-        f"Speakers:    "
-        f"{MIN_SPEAKERS}-"
-        f"{MAX_SPEAKERS}"
-    )
+    print(f"Speakers:    {MIN_SPEAKERS}-{MAX_SPEAKERS}")
 
-    print(
-        f"Pruebas:     {total_pruebas}"
-    )
+    print(f"Pruebas:     {total_pruebas}")
 
     print("=" * 80)
 
-    # ========================================================
-    # EJECUTAR PRUEBAS
-    # ========================================================
-
-    for numero, prueba in enumerate(
-        PRUEBAS,
-        start=1,
-    ):
-
+    for numero, prueba in enumerate(pruebas, start=1):
         print()
         print("#" * 80)
 
-        print(
-            f"PRUEBA "
-            f"{numero}/"
-            f"{total_pruebas}"
-        )
+        print(f"PRUEBA {numero}/{total_pruebas}")
 
         print("#" * 80)
 
-        print(
-            f"Nombre:          "
-            f"{prueba['nombre']}"
-        )
+        print(f"Nombre:          {prueba['nombre']}")
 
-        print(
-            f"Modo ASR:        "
-            f"{prueba['modo']}"
-        )
+        print(f"Modo ASR:        {prueba['modo']}")
 
-        print(
-            f"ASR device:      "
-            f"{prueba['asr']}"
-        )
+        print(f"ASR device:      {prueba['asr']}")
 
-        print(
-            f"Diar. device:    "
-            f"{prueba['diar']}"
-        )
+        print(f"Diar. device:    {prueba['diar']}")
 
-        print(
-            f"Speakers:        "
-            f"{MIN_SPEAKERS}-"
-            f"{MAX_SPEAKERS}"
-        )
+        print(f"Speakers:        {MIN_SPEAKERS}-{MAX_SPEAKERS}")
 
         print("#" * 80)
 
-        inicio_prueba = (
-            time.perf_counter()
-        )
+        inicio_prueba = time.perf_counter()
 
         try:
-
             resultado = procesar_llamada(
-                archivo_entrada=ARCHIVO,
-
-                modo_transcripcion=
-                    prueba["modo"],
-
-                dispositivo_asr=
-                    prueba["asr"],
-
-                dispositivo_diarizacion=
-                    prueba["diar"],
-
-                min_hablantes=
-                    MIN_SPEAKERS,
-
-                max_hablantes=
-                    MAX_SPEAKERS,
-
-                nombre_experimento=
-                    RUN_ID,
+                archivo_entrada=archivo,
+                modo_transcripcion=prueba["modo"],
+                dispositivo_asr=prueba["asr"],
+                dispositivo_diarizacion=prueba["diar"],
+                min_hablantes=MIN_SPEAKERS,
+                max_hablantes=MAX_SPEAKERS,
+                nombre_experimento=RUN_ID,
             )
 
-            tiempo_externo = (
-                time.perf_counter()
-                - inicio_prueba
-            )
+            tiempo_externo = time.perf_counter() - inicio_prueba
 
-            # =================================================
-            # RAMA PRINCIPAL
-            # =================================================
+            ramas = resultado.get("branches", [])
 
-            ramas = resultado.get(
-                "branches",
-                [],
-            )
+            primera_rama = ramas[0] if ramas else {}
 
-            primera_rama = (
-                ramas[0]
-                if ramas
-                else {}
-            )
+            speakers = sorted({voz for rama in ramas for voz in rama["speakers_detectados"]})
 
-            # =================================================
-            # SPEAKERS
-            # =================================================
+            timing = resultado.get("timing", {})
 
-            speakers = (
-                primera_rama.get(
-                    "speakers_detectados"
-                )
-                or primera_rama.get(
-                    "speakers"
-                )
-                or []
-            )
+            duracion_audio = resultado.get("audio_duration_seconds")
 
-            # =================================================
-            # TIEMPOS
-            # =================================================
+            tiempo_diarizacion = timing.get("diarization")
 
-            timing = resultado.get(
-                "timing",
-                {},
-            )
+            tiempo_transcripcion = timing.get("transcription")
 
-            duracion_audio = (
-                resultado.get(
-                    "audio_duration_seconds"
-                )
-            )
-
-            tiempo_diarizacion = (
-                timing.get(
-                    "diarization"
-                )
-            )
-
-            tiempo_transcripcion = (
-                timing.get(
-                    "transcription"
-                )
-            )
-
-            tiempo_total = (
-                timing.get(
-                    "total",
-                    tiempo_externo,
-                )
-            )
-
-            # =================================================
-            # RTF
-            # =================================================
+            tiempo_total = timing.get("total", tiempo_externo)
 
             rtf_diarizacion = None
             rtf_transcripcion = None
             rtf_total = None
 
-            if (
-                duracion_audio
-                and duracion_audio > 0
-            ):
-
+            if duracion_audio and duracion_audio > 0:
                 if tiempo_diarizacion is not None:
-                    rtf_diarizacion = (
-                        tiempo_diarizacion
-                        / duracion_audio
-                    )
+                    rtf_diarizacion = tiempo_diarizacion / duracion_audio
 
                 if tiempo_transcripcion is not None:
-                    rtf_transcripcion = (
-                        tiempo_transcripcion
-                        / duracion_audio
-                    )
+                    rtf_transcripcion = tiempo_transcripcion / duracion_audio
 
                 if tiempo_total is not None:
-                    rtf_total = (
-                        tiempo_total
-                        / duracion_audio
-                    )
-
-            # =================================================
-            # FILA RESULTADO
-            # =================================================
+                    rtf_total = tiempo_total / duracion_audio
 
             fila = {
-                "run_id":
-                    RUN_ID,
-
-                "test":
-                    prueba["nombre"],
-
-                "status":
-                    "OK",
-
-                "modo_asr":
-                    prueba["modo"],
-
-                "asr_device":
-                    prueba["asr"],
-
-                "diarization_device":
-                    prueba["diar"],
-
-                "min_speakers":
-                    MIN_SPEAKERS,
-
-                "max_speakers":
-                    MAX_SPEAKERS,
-
-                "detected_speakers":
-                    len(speakers),
-
-                "speaker_ids":
-                    "|".join(speakers),
-
-                "transcription_model":
-                    primera_rama.get(
-                        "modelo_transcripcion",
-                        "",
-                    ),
-
-                "transcription_backend":
-                    primera_rama.get(
-                        "backend_transcripcion",
-                        "",
-                    ),
-
-                "compute_type":
-                    primera_rama.get(
-                        "compute_type_transcripcion",
-                        "",
-                    ),
-
-                "diarization_model":
-                    primera_rama.get(
-                        "modelo_diarizacion",
-                        "",
-                    ),
-
-                "audio_duration_seconds":
-                    duracion_audio,
-
-                "diarization_seconds":
-                    tiempo_diarizacion,
-
-                "transcription_seconds":
-                    tiempo_transcripcion,
-
-                "total_seconds":
-                    tiempo_total,
-
-                "diarization_rtf":
-                    rtf_diarizacion,
-
-                "transcription_rtf":
-                    rtf_transcripcion,
-
-                "total_rtf":
-                    rtf_total,
-
-                "json":
-                    str(
-                        resultado.get(
-                            "json",
-                            "",
-                        )
-                    ),
-
-                "txt":
-                    str(
-                        resultado.get(
-                            "txt",
-                            "",
-                        )
-                    ),
-
-                "error":
-                    "",
+                "run_id": RUN_ID,
+                "test": prueba["nombre"],
+                "status": "OK",
+                "modo_asr": prueba["modo"],
+                "asr_device": primera_rama.get("dispositivo_asr_efectivo", prueba["asr"]),
+                "diarization_device": prueba["diar"],
+                "min_speakers": MIN_SPEAKERS,
+                "max_speakers": MAX_SPEAKERS,
+                "detected_speakers": len(speakers),
+                "speaker_ids": "|".join(speakers),
+                "transcription_model": primera_rama.get("modelo_transcripcion", ""),
+                "transcription_backend": primera_rama.get("backend_transcripcion", ""),
+                "compute_type": primera_rama.get("compute_type_transcripcion", ""),
+                "diarization_model": primera_rama.get("modelo_diarizacion", ""),
+                "audio_duration_seconds": duracion_audio,
+                "diarization_seconds": tiempo_diarizacion,
+                "transcription_seconds": tiempo_transcripcion,
+                "total_seconds": tiempo_total,
+                "diarization_rtf": rtf_diarizacion,
+                "transcription_rtf": rtf_transcripcion,
+                "total_rtf": rtf_total,
+                "json": str(resultado.get("json", "")),
+                "txt": str(resultado.get("txt", "")),
+                "error": "",
             }
 
-            resultados.append(
-                fila
-            )
+            resultados.append(fila)
 
             print()
-            print(
-                "PRUEBA OK"
-            )
+            print("PRUEBA OK")
 
-            print(
-                f"Diarización: "
-                f"{tiempo_diarizacion:.2f} s"
-            )
+            print(f"Diarización: {tiempo_diarizacion:.2f} s")
 
-            print(
-                f"Transcripción: "
-                f"{tiempo_transcripcion:.2f} s"
-            )
+            print(f"Transcripción: {tiempo_transcripcion:.2f} s")
 
-            print(
-                f"Total: "
-                f"{tiempo_total:.2f} s"
-            )
+            print(f"Total: {tiempo_total:.2f} s")
 
             if rtf_transcripcion is not None:
-
-                print(
-                    f"RTF ASR: "
-                    f"{rtf_transcripcion:.3f}"
-                )
-
-        # ====================================================
-        # ERROR
-        # ====================================================
+                print(f"RTF ASR: {rtf_transcripcion:.3f}")
 
         except Exception as error:
-
-            tiempo_externo = (
-                time.perf_counter()
-                - inicio_prueba
-            )
+            tiempo_externo = time.perf_counter() - inicio_prueba
 
             fila = {
-                "run_id":
-                    RUN_ID,
-
-                "test":
-                    prueba["nombre"],
-
-                "status":
-                    "ERROR",
-
-                "modo_asr":
-                    prueba["modo"],
-
-                "asr_device":
-                    prueba["asr"],
-
-                "diarization_device":
-                    prueba["diar"],
-
-                "min_speakers":
-                    MIN_SPEAKERS,
-
-                "max_speakers":
-                    MAX_SPEAKERS,
-
-                "detected_speakers":
-                    "",
-
-                "speaker_ids":
-                    "",
-
-                "transcription_model":
-                    "",
-
-                "transcription_backend":
-                    "",
-
-                "compute_type":
-                    "",
-
-                "diarization_model":
-                    "",
-
-                "audio_duration_seconds":
-                    "",
-
-                "diarization_seconds":
-                    "",
-
-                "transcription_seconds":
-                    "",
-
-                "total_seconds":
-                    tiempo_externo,
-
-                "diarization_rtf":
-                    "",
-
-                "transcription_rtf":
-                    "",
-
-                "total_rtf":
-                    "",
-
-                "json":
-                    "",
-
-                "txt":
-                    "",
-
-                "error":
-                    (
-                        f"{type(error).__name__}: "
-                        f"{error}"
-                    ),
+                "run_id": RUN_ID,
+                "test": prueba["nombre"],
+                "status": "ERROR",
+                "modo_asr": prueba["modo"],
+                "asr_device": prueba["asr"],
+                "diarization_device": prueba["diar"],
+                "min_speakers": MIN_SPEAKERS,
+                "max_speakers": MAX_SPEAKERS,
+                "detected_speakers": "",
+                "speaker_ids": "",
+                "transcription_model": "",
+                "transcription_backend": "",
+                "compute_type": "",
+                "diarization_model": "",
+                "audio_duration_seconds": "",
+                "diarization_seconds": "",
+                "transcription_seconds": "",
+                "total_seconds": tiempo_externo,
+                "diarization_rtf": "",
+                "transcription_rtf": "",
+                "total_rtf": "",
+                "json": "",
+                "txt": "",
+                "error": (f"{type(error).__name__}: {error}"),
             }
 
-            resultados.append(
-                fila
-            )
+            resultados.append(fila)
 
             print()
-            print(
-                "PRUEBA FALLIDA"
-            )
+            print("PRUEBA FALLIDA")
 
-            print(
-                f"{type(error).__name__}: "
-                f"{error}"
-            )
+            print(f"{type(error).__name__}: {error}")
 
-        # ----------------------------------------------------
-        # GUARDAR INMEDIATAMENTE
-        # ----------------------------------------------------
+        guardar_csv(resultados)
 
-        guardar_csv(
-            resultados
-        )
+    tiempo_benchmark = time.perf_counter() - inicio_benchmark
 
-    # ========================================================
-    # RESUMEN
-    # ========================================================
+    exitosas = sum(fila["status"] == "OK" for fila in resultados)
 
-    tiempo_benchmark = (
-        time.perf_counter()
-        - inicio_benchmark
-    )
-
-    exitosas = sum(
-        fila["status"] == "OK"
-        for fila in resultados
-    )
-
-    fallidas = (
-        len(resultados)
-        - exitosas
-    )
+    fallidas = len(resultados) - exitosas
 
     print()
     print("=" * 80)
     print("BENCHMARK TERMINADO")
     print("=" * 80)
 
-    print(
-        f"Pruebas totales : "
-        f"{len(resultados)}"
-    )
+    print(f"Pruebas totales : {len(resultados)}")
 
-    print(
-        f"Exitosas        : "
-        f"{exitosas}"
-    )
+    print(f"Exitosas        : {exitosas}")
 
-    print(
-        f"Fallidas        : "
-        f"{fallidas}"
-    )
+    print(f"Fallidas        : {fallidas}")
 
-    print(
-        f"Tiempo total    : "
-        f"{tiempo_benchmark:.2f} s"
-    )
+    print(f"Tiempo total    : {tiempo_benchmark:.2f} s")
 
-    print(
-        f"CSV             : "
-        f"{CSV_SALIDA}"
-    )
+    print(f"CSV             : {CSV_SALIDA}")
 
     print("=" * 80)
 
+    if fallidas:
+        raise RuntimeError(f"{fallidas} prueba(s) de benchmark fallaron. Revisa el CSV.")
 
-# ============================================================
-# MAIN
-# ============================================================
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Compara dispositivos con una grabación corta.")
+    parser.add_argument("archivo", nargs="?", default=ARCHIVO)
+    main(parser.parse_args().archivo)

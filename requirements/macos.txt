@@ -1,2 +1,3 @@
+# macOS 14 o posterior con Python arm64.
 -r common.txt
-mlx-whisper
+mlx-whisper==0.4.3
