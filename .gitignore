@@ -13,11 +13,9 @@ __pycache__/
 Thumbs.db
 
 # Grabaciones, documentos fuente, transcripciones y artefactos de evaluación
-/input/*
 !/input/.gitkeep
 /output/
 /temp/
-*.mp3
 *.wav
 *.m4a
 *.flac
@@ -25,7 +23,7 @@ Thumbs.db
 *.opus
 *.aac
 *.mp4
-*.docx
+
 
 # Documentos de trabajo y parche local de una integración previa
 /INSTRUCCIONES.md
